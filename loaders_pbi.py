@@ -1,427 +1,294 @@
-from collections import Counter
 import io
 import json
+import os
 import zipfile
+from dotenv import load_dotenv
 from googleapiclient.http import MediaIoBaseDownload
+from pypdf import PdfReader
+import streamlit as st
+
+from loaders_sql import get_oauth_drive_service
+
+load_dotenv()
 
 
-def list_pbi_student_folders(service, pbi_root_id):
-    """Google Drive'daki Power BI ana klasörünün altındaki tüm öğrenci klasörlerini listeler."""
-    try:
-        query = (
-            f"'{pbi_root_id}' in parents and "
-            "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-        )
-        folders = {}
-        page_token = None
-
-        while True:
-            response = (
-                service.files()
-                .list(
-                    q=query,
-                    spaces="drive",
-                    fields="nextPageToken, files(id, name)",
-                    pageSize=100,
-                    supportsAllDrives=True,
-                    includeItemsFromAllDrives=True,
-                    pageToken=page_token,
-                )
-                .execute()
-            )
-
-            for folder in response.get("files", []):
-                folders[folder["name"]] = folder["id"]
-
-            page_token = response.get("nextPageToken")
-            if not page_token:
-                break
-
-        return dict(sorted(folders.items()))
-    except Exception:
-        return {}
-
-
-def _decode_pbi_json(raw_bytes):
-    """Power BI iç JSON dosyalarını (genellikle UTF-16-LE) güvenli biçimde çözer."""
-    for enc in ("utf-16-le", "utf-8-sig", "utf-8"):
-        try:
-            text = raw_bytes.decode(enc)
-            return json.loads(text)
-        except Exception:
-            continue
-    return None
-
-
-def _extract_visual_title(single_visual):
-    """Görselin özel başlığı varsa metnini döndürür."""
-    try:
-        titles = single_visual.get("vcObjects", {}).get("title", [])
-        for t in titles:
-            expr = t.get("properties", {}).get("text", {}).get("expr", {})
-            val = expr.get("Literal", {}).get("Value", "")
-            if val:
-                return val.strip("'\" ")
-    except Exception:
-        pass
-    return ""
-
-
-def _parse_prototype_query(pq, tables_used, measures_used, columns_used):
-    """Visual içindeki prototypeQuery yapısından tablo, DAX ölçüsü ve sütun adlarını ayıklar."""
-    if not isinstance(pq, dict):
-        return
-
-    alias_to_entity = {}
-    for src in pq.get("From", []):
-        if isinstance(src, dict) and src.get("Entity"):
-            entity = str(src["Entity"])
-            tables_used.add(entity)
-            if src.get("Name"):
-                alias_to_entity[src["Name"]] = entity
-
-    for sel in pq.get("Select", []):
-        if not isinstance(sel, dict):
-            continue
-
-        # Özel DAX Ölçüsü (Measure)
-        if "Measure" in sel and isinstance(sel["Measure"], dict):
-            prop = sel["Measure"].get("Property")
-            src_alias = (
-                sel["Measure"]
-                .get("Expression", {})
-                .get("SourceRef", {})
-                .get("Source")
-            )
-            tbl = alias_to_entity.get(src_alias, "")
-            if prop:
-                measures_used.add(f"{tbl}.{prop}" if tbl else str(prop))
-
-        # Doğrudan Sütun
-        elif "Column" in sel and isinstance(sel["Column"], dict):
-            prop = sel["Column"].get("Property")
-            src_alias = (
-                sel["Column"]
-                .get("Expression", {})
-                .get("SourceRef", {})
-                .get("Source")
-            )
-            tbl = alias_to_entity.get(src_alias, "")
-            if prop:
-                columns_used.add(f"{tbl}.{prop}" if tbl else str(prop))
-
-        # Toplama (Aggregation) içindeki Sütun
-        elif "Aggregation" in sel and isinstance(sel["Aggregation"], dict):
-            col_node = sel["Aggregation"].get("Expression", {}).get("Column", {})
-            if isinstance(col_node, dict) and col_node.get("Property"):
-                src_alias = (
-                    col_node.get("Expression", {})
-                    .get("SourceRef", {})
-                    .get("Source")
-                )
-                tbl = alias_to_entity.get(src_alias, "")
-                columns_used.add(
-                    f"{tbl}.{col_node['Property']}"
-                    if tbl
-                    else str(col_node["Property"])
-                )
-
-
-def parse_pbix_content(raw_bytes):
-    """.pbix (ZIP) dosyasını açarak sayfa mimarisi, görseller, sorgulanan tablolar ve DAX ölçülerini çıkarır."""
-    summary_lines = ["DOSYA TİPİ: Power BI (.pbix)"]
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as z:
-            file_list = z.namelist()
-
-            tables_used = set()
-            measures_used = set()
-            columns_used = set()
-            all_visual_types = Counter()
-            slicer_count = 0
-            nav_button_count = 0
-            filtered_visuals = 0
-
-            # 1. Rapor Görsel, Sayfa ve Sorgu Yapısı (Report/Layout)
-            layout_files = [
-                f for f in file_list if f.lower().endswith("report/layout") or f.lower() == "layout"
-            ]
-            if not layout_files:
-                layout_files = [f for f in file_list if "layout" in f.lower()]
-
-            if layout_files:
-                layout_data = _decode_pbi_json(z.read(layout_files[0]))
-                if layout_data:
-                    # Rapor seviyesi filtreler ve yer imleri (bookmarks)
-                    report_filters = layout_data.get("filters")
-                    if report_filters and report_filters != "[]":
-                        summary_lines.append("📌 Rapor Seviyesi Filtre: Mevcut")
-
-                    try:
-                        rep_cfg = json.loads(layout_data.get("config", "{}"))
-                        bookmarks = rep_cfg.get("bookmarks", [])
-                        if bookmarks:
-                            summary_lines.append(
-                                f"📌 Yer İmi (Bookmark) Sayısı: {len(bookmarks)}"
-                            )
-                    except Exception:
-                        pass
-
-                    pages = layout_data.get("sections", [])
-                    summary_lines.append(f"📌 Toplam Sayfa Sayısı: {len(pages)}")
-
-                    for idx, page in enumerate(pages, 1):
-                        page_name = page.get("displayName", f"Sayfa {idx}")
-                        visuals = page.get("visualContainers", [])
-                        page_visual_types = []
-                        page_titles = []
-                        page_has_filter = bool(
-                            page.get("filters") and page.get("filters") != "[]"
-                        )
-
-                        for v in visuals:
-                            if v.get("filters") and v.get("filters") != "[]":
-                                filtered_visuals += 1
-
-                            try:
-                                cfg = json.loads(v.get("config", "{}"))
-                            except Exception:
-                                continue
-
-                            sv = cfg.get("singleVisual", {})
-                            if not sv:
-                                continue
-
-                            v_type = sv.get("visualType", "Bilinmeyen Görsel")
-                            page_visual_types.append(v_type)
-                            all_visual_types[v_type] += 1
-
-                            v_low = v_type.lower()
-                            if "slicer" in v_low:
-                                slicer_count += 1
-                            if any(
-                                k in v_low
-                                for k in ["button", "navigator", "bookmark"]
-                            ):
-                                nav_button_count += 1
-
-                            title_txt = _extract_visual_title(sv)
-                            if title_txt and title_txt not in page_titles:
-                                page_titles.append(title_txt[:60])
-
-                            # Görselin kullandığı tablo / measure / sütunları ayıkla
-                            _parse_prototype_query(
-                                sv.get("prototypeQuery"),
-                                tables_used,
-                                measures_used,
-                                columns_used,
-                            )
-
-                        summary_lines.append(f"\n--- SAYFA {idx}: [{page_name}] ---")
-                        summary_lines.append(
-                            f"Görsel Sayısı: {len(visuals)} | Sayfa Filtresi: {'Var' if page_has_filter else 'Yok'}"
-                        )
-                        if page_visual_types:
-                            counts = Counter(page_visual_types)
-                            summary_lines.append(
-                                f"Görsel Dağılımı: {dict(counts.most_common(10))}"
-                            )
-                        if page_titles:
-                            summary_lines.append(
-                                f"Görsel Başlıkları: {', '.join(page_titles[:10])}"
-                            )
-                else:
-                    summary_lines.append(
-                        "Report/Layout bulundu ancak JSON yapısı çözümlenemedi."
-                    )
-
-            # Genel Özet (Layout sorgularından çıkarılan veri modeli kanıtları)
-            summary_lines.append("\n" + "=" * 45)
-            summary_lines.append("📊 RAPOR GENEL ANALİZ ÖZETİ (Layout Sorgularından):")
-            summary_lines.append(
-                f"• Toplam Görsel Çeşidi ({len(all_visual_types)} tür): {dict(all_visual_types.most_common(12))}"
-            )
-            summary_lines.append(
-                f"• İnteraktivite: {slicer_count} Dilimleyici (Slicer), "
-                f"{nav_button_count} Buton/Navigasyon, {filtered_visuals} Filtreli Görsel"
-            )
-            summary_lines.append(
-                f"• Görsellerde Kullanılan Tablolar ({len(tables_used)} adet): "
-                f"{', '.join(sorted(tables_used)[:20]) if tables_used else 'Tespit edilemedi'}"
-            )
-            summary_lines.append(
-                f"• Görsellerde Kullanılan DAX Ölçüleri / Measures ({len(measures_used)} adet): "
-                f"{', '.join(sorted(measures_used)[:25]) if measures_used else 'Özel Measure tespit edilemedi'}"
-            )
-            if columns_used:
-                summary_lines.append(
-                    f"• Örnek Kullanılan Sütunlar ({len(columns_used)} adet): "
-                    f"{', '.join(sorted(columns_used)[:20])}"
-                )
-
-            # 2. Varsa Açık Veri Modeli Şeması (DataModelSchema - genelde .pbit içinde bulunur)
-            schema_files = [f for f in file_list if "datamodelschema" in f.lower()]
-            if schema_files:
-                schema_data = _decode_pbi_json(z.read(schema_files[0]))
-                if schema_data:
-                    model = schema_data.get("model", {})
-                    tables = model.get("tables", [])
-                    relationships = model.get("relationships", [])
-
-                    summary_lines.append("\n" + "=" * 45)
-                    summary_lines.append(
-                        f"📌 AÇIK VERİ MODELİ (DataModelSchema): {len(tables)} tablo, {len(relationships)} ilişki"
-                    )
-                    if relationships:
-                        rel_list = [
-                            f"{r.get('fromTable')}.{r.get('fromColumn')} -> {r.get('toTable')}.{r.get('toColumn')}"
-                            for r in relationships[:15]
-                        ]
-                        summary_lines.append("• İlişkiler: " + " | ".join(rel_list))
-
-                    schema_measures = []
-                    for t in tables:
-                        for m in t.get("measures", []):
-                            m_name = m.get("name")
-                            m_expr = m.get("expression")
-                            if isinstance(m_expr, list):
-                                m_expr = " ".join(str(x) for x in m_expr)
-                            if m_name:
-                                schema_measures.append(
-                                    f"{m_name} = {str(m_expr).strip()[:100]}"
-                                )
-                    if schema_measures:
-                        summary_lines.append(
-                            f"• Şemadaki DAX Formülleri ({len(schema_measures)} adet):"
-                        )
-                        for sm in schema_measures[:12]:
-                            summary_lines.append(f"  - {sm}")
-            else:
-                summary_lines.append(
-                    "\nℹ️ Not: Standart .pbix dosyasında veri modeli sıkıştırılmış binary (DataModel) "
-                    "tutulduğu için tablo ilişkileri ve DAX formül kodları dışarıdan okunamaz; "
-                    "yukarıdaki tablo ve Measure listesi görsel sorgularından doğrulanmıştır."
-                )
-
-        full_text = "\n".join(summary_lines)
-        if len(full_text) > 25000:
-            full_text = full_text[:25000] + "\n\n[... Özet uzunluk sınırı nedeniyle kırpıldı ...]"
-        return full_text
-
-    except Exception as e:
-        return f"Power BI (.pbix) dosyası açılırken hata: {str(e)}"
-
-
-def parse_pdf_content(raw_bytes, file_name):
-    """PDF olarak teslim edilen Power BI raporlarından sayfa sayısı ve metin/KPI içeriklerini çıkarır."""
-    lines = [f"DOSYA TİPİ: Power BI PDF Raporu ({file_name})"]
-    try:
-        try:
-            from pypdf import PdfReader
-        except ImportError:
-            from PyPDF2 import PdfReader
-
-        reader = PdfReader(io.BytesIO(raw_bytes))
-        total_pages = len(reader.pages)
-        lines.append(f"📌 Toplam PDF Sayfa Sayısı: {total_pages}\n")
-
-        extracted_any = False
-        for idx, page in enumerate(reader.pages[:12], 1):
-            txt = (page.extract_text() or "").strip()
-            lines.append(f"--- PDF SAYFA {idx} ---")
-            if txt:
-                extracted_any = True
-                lines.append(txt[:1800])
-            else:
-                lines.append("(Bu sayfada seçilebilir metin bulunamadı; görsel tabanlı olabilir.)")
-            lines.append("")
-
-        if not extracted_any:
-            lines.append(
-                "⚠️ PDF içinden metin okunamadı (ekran görüntüsü olarak kaydedilmiş olabilir). "
-                "Drive bağlantısı üzerinden gözle kontrol gereklidir."
-            )
-    except ImportError:
-        lines.append(
-            "⚠️ PDF metin okuması için 'pypdf' kütüphanesi kurulu değil. "
-            "Lütfen requirements.txt dosyasına 'pypdf' ekleyin."
-        )
-    except Exception as e:
-        lines.append(f"PDF okuma hatası: {str(e)}")
-
-    lines.append(
-        "\nℹ️ Not: PDF tesliminde arka plandaki DAX formülleri, veri modeli ilişkileri ve "
-        "etkileşimli slicer/filtre davranışı doğrudan doğrulanamaz."
+def get_pbi_root_folder_id():
+    """secrets.toml veya .env üzerinden Power BI ana klasör ID'sini okur."""
+    folder_id = (
+        st.secrets.get("pbi_folder_id")
+        or os.getenv("pbi_folder_id")
+        or os.getenv("PBI_FOLDER_ID")
     )
-    return "\n".join(lines)
+    if not folder_id:
+        raise ValueError(
+            "pbi_folder_id bulunamadı! Lütfen secrets.toml veya .env dosyasına"
+            " ekleyin."
+        )
+    return str(folder_id).strip()
 
 
-def get_pbi_file_from_student_folder(service, student_folder_id):
-    """Öğrenci klasöründen en güncel .pbix (yoksa .pdf) dosyasını indirir ve analiz özetini döndürür."""
-    try:
-        query = f"'{student_folder_id}' in parents and trashed = false"
+def get_pbi_student_folders():
+    """Power BI ana klasörü altındaki tüm öğrenci klasörlerini döndürür."""
+    service = get_oauth_drive_service()
+    root_id = get_pbi_root_folder_id()
+
+    student_map = {}
+    page_token = None
+    query = (
+        f"'{root_id}' in parents and mimeType = "
+        "'application/vnd.google-apps.folder' and trashed = false"
+    )
+
+    while True:
         response = (
             service.files()
             .list(
                 q=query,
                 spaces="drive",
-                orderBy="modifiedTime desc",
-                fields="files(id, name, mimeType, webViewLink, modifiedTime)",
-                pageSize=25,
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
+                fields="nextPageToken, files(id, name)",
+                pageSize=200,
+                pageToken=page_token,
             )
             .execute()
         )
+        for item in response.get("files", []):
+            name = item.get("name", "").strip()
+            if name:
+                student_map[name] = item["id"]
 
-        files = response.get("files", [])
-        if not files:
-            return None, "Klasör boş.", None
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
 
-        pbix_file = None
-        pdf_file = None
-        for f in files:
-            name_lower = f["name"].lower()
-            mime = f.get("mimeType", "")
+    return dict(sorted(student_map.items(), key=lambda x: x[0].lower()))
 
-            if mime.startswith("application/vnd.google-apps"):
+
+def _download_drive_file_bytes(service, file_id):
+    """Google Drive üzerindeki ikili dosyayı (bytes) belleğe indirir."""
+    request = service.files().get_media(fileId=file_id)
+    fh = io.BytesIO()
+    downloader = MediaIoBaseDownload(fh, request)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    fh.seek(0)
+    return fh.read()
+
+
+def _extract_dax_and_schema(pbix_zip):
+    """DataModelSchema veya DiagramLayout içinden tablo ve DAX ölçüsü ipuçlarını çıkarır."""
+    findings = []
+    namelist = pbix_zip.namelist()
+
+    for candidate in ("DataModelSchema", "DiagramLayout"):
+        if candidate not in namelist:
+            continue
+        raw = pbix_zip.read(candidate)
+        text = None
+        for enc in ("utf-16-le", "utf-8-sig", "utf-8", "latin-1"):
+            try:
+                decoded = raw.decode(enc)
+                if "{" in decoded:
+                    text = decoded
+                    break
+            except Exception:
                 continue
+        if not text:
+            continue
 
-            if name_lower.endswith(".pbix") and pbix_file is None:
-                pbix_file = f
-            elif name_lower.endswith(".pdf") and pdf_file is None:
-                pdf_file = f
+        try:
+            data = json.loads(text)
+            if candidate == "DataModelSchema":
+                tables = data.get("model", {}).get("tables", [])
+                for tbl in tables:
+                    t_name = tbl.get("name", "")
+                    if t_name.startswith("DateTableTemplate") or t_name.startswith("LocalDateTable"):
+                        continue
+                    cols = [c.get("name") for c in tbl.get("columns", []) if c.get("name")]
+                    measures = tbl.get("measures", [])
+                    findings.append(f"Tablo: {t_name} (Sütun sayısı: {len(cols)})")
+                    for m in measures[:25]:
+                        m_name = m.get("name", "")
+                        expr = m.get("expression", "")
+                        if isinstance(expr, list):
+                            expr = " ".join(str(x) for x in expr)
+                        expr_clean = " ".join(str(expr).split())
+                        findings.append(f"  - DAX Measure [{m_name}]: {expr_clean[:220]}")
+        except Exception:
+            pass
 
-        # Öncelik daima en güncel .pbix dosyasında; yoksa .pdf alınır
-        target_file = pbix_file or pdf_file
-        if not target_file:
-            return (
-                None,
-                "Klasörde .pbix veya .pdf uzantılı proje dosyası bulunamadı.",
-                None,
-            )
+    return findings
 
-        file_id = target_file["id"]
-        file_name = target_file["name"]
-        drive_link = target_file.get(
-            "webViewLink", f"https://drive.google.com/file/d/{file_id}/view"
+
+def _extract_visual_fields(config_dict):
+    """Bir Power BI görselinin config JSON'ından türünü ve kullanılan alanları çıkarır."""
+    single_visual = config_dict.get("singleVisual", {})
+    visual_type = single_visual.get("visualType", "unknown")
+    projections = single_visual.get("projections", {})
+
+    fields = []
+    for role, items in projections.items():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            q_ref = item.get("queryRef")
+            if q_ref:
+                fields.append(f"{role}: {q_ref}")
+
+    title_text = ""
+    vc_objects = single_visual.get("vcObjects", {})
+    titles = vc_objects.get("title", [])
+    if isinstance(titles, list) and titles:
+        expr = (
+            titles[0]
+            .get("properties", {})
+            .get("text", {})
+            .get("expr", {})
+            .get("Literal", {})
+            .get("Value", "")
         )
+        if expr:
+            title_text = str(expr).strip("'\"")
 
-        request = service.files().get_media(fileId=file_id)
-        fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, request)
+    return visual_type, title_text, fields
 
-        done = False
-        while not done:
-            status, done = downloader.next_chunk()
 
-        raw_bytes = fh.getvalue()
-        if file_name.lower().endswith(".pbix"):
-            pbi_summary = parse_pbix_content(raw_bytes)
-        else:
-            pbi_summary = parse_pdf_content(raw_bytes, file_name)
+def parse_pbix_content(raw_bytes, file_name):
+    """.pbix arşivinin içindeki Report/Layout ve şema bilgilerini yapısal metne dönüştürür."""
+    lines = [f"DOSYA TİPİ: Power BI (.pbix) — {file_name}"]
 
-        return pbi_summary, file_name, drive_link
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            namelist = zf.namelist()
+            lines.append(f"Arşiv İçeriği: {', '.join(namelist[:20])}")
 
+            if "Report/Layout" not in namelist:
+                lines.append("UYARI: Report/Layout bileşeni arşiv içinde bulunamadı.")
+                return "\n".join(lines)
+
+            layout_raw = zf.read("Report/Layout")
+            layout_json = None
+            for enc in ("utf-16-le", "utf-8-sig", "utf-8", "latin-1"):
+                try:
+                    decoded = layout_raw.decode(enc)
+                    layout_json = json.loads(decoded)
+                    break
+                except Exception:
+                    continue
+
+            if not layout_json:
+                lines.append("UYARI: Report/Layout JSON olarak çözümlenemedi.")
+                return "\n".join(lines)
+
+            sections = layout_json.get("sections", [])
+            lines.append(f"Toplam Rapor Sayfası Sayısı: {len(sections)}\n")
+
+            all_visual_types = set()
+            all_query_refs = set()
+            slicer_count = 0
+
+            for idx, sec in enumerate(sections, start=1):
+                sec_name = sec.get("displayName") or sec.get("name") or f"Sayfa {idx}"
+                containers = sec.get("visualContainers", [])
+                lines.append(f"--- SAYFA {idx}: {sec_name} (Bileşen Sayısı: {len(containers)}) ---")
+
+                for vc in containers:
+                    cfg_raw = vc.get("config")
+                    if not cfg_raw:
+                        continue
+                    try:
+                        cfg = json.loads(cfg_raw) if isinstance(cfg_raw, str) else cfg_raw
+                    except Exception:
+                        continue
+
+                    v_type, v_title, v_fields = _extract_visual_fields(cfg)
+                    if v_type == "unknown":
+                        continue
+
+                    all_visual_types.add(v_type)
+                    if v_type == "slicer":
+                        slicer_count += 1
+                    for f in v_fields:
+                        all_query_refs.add(f.split(": ", 1)[-1])
+
+                    title_part = f" | Başlık: '{v_title}'" if v_title else ""
+                    fields_part = f" | Alanlar: {', '.join(v_fields[:8])}" if v_fields else ""
+                    lines.append(f"  * Görsel Türü: {v_type}{title_part}{fields_part}")
+
+            lines.append("\n=== GENEL ÖZET İSTATİSTİKLERİ ===")
+            lines.append(f"- Kullanılan Farklı Görsel Türleri ({len(all_visual_types)}): {', '.join(sorted(all_visual_types))}")
+            lines.append(f"- Toplam Dilimleyici (Slicer) Sayısı: {slicer_count}")
+            lines.append(f"- Sorgulanan Tablo/Sütun/Measure Referansları ({len(all_query_refs)}): {', '.join(sorted(all_query_refs)[:40])}")
+
+            schema_lines = _extract_dax_and_schema(zf)
+            if schema_lines:
+                lines.append("\n=== VERİ MODELİ VE DAX ÖLÇÜLERİ ===")
+                lines.extend(schema_lines[:60])
+
+    except zipfile.BadZipFile:
+        lines.append("HATA: Dosya geçerli bir .pbix (ZIP) arşivi değil.")
     except Exception as e:
-        return None, f"Power BI dosyası indirme hatası: {str(e)}", None
+        lines.append(f"HATA: .pbix ayrıştırılırken beklenmeyen hata: {str(e)}")
+
+    return "\n".join(lines)[:45000]
+
+
+def parse_pdf_content(raw_bytes, file_name):
+    """PDF olarak teslim edilen Power BI raporlarından sayfa sayısını ve metinleri çıkarır."""
+    lines = [f"DOSYA TİPİ: Power BI PDF Raporu ({file_name})"]
+    try:
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        total_pages = len(reader.pages)
+        lines.append(f"Toplam PDF Sayfa Sayısı: {total_pages}\n")
+
+        for idx, page in enumerate(reader.pages, start=1):
+            txt = (page.extract_text() or "").strip()
+            lines.append(f"--- SAYFA {idx} ---")
+            lines.append(txt[:4000] if txt else "(Bu sayfada metin katmanı bulunamadı / görsel ağırlıklı sayfa)")
+    except Exception as e:
+        lines.append(f"HATA: PDF dosyası okunurken hata oluştu: {str(e)}")
+
+    return "\n".join(lines)[:45000]
+
+
+def get_student_pbi_content(folder_id, student_name):
+    """Öğrencinin klasöründeki .pbix veya .pdf dosyasını bulur ve özetini döndürür."""
+    service = get_oauth_drive_service()
+    query = f"'{folder_id}' in parents and trashed = false"
+    response = (
+        service.files()
+        .list(
+            q=query,
+            spaces="drive",
+            fields="files(id, name, mimeType, modifiedTime)",
+            orderBy="modifiedTime desc",
+            pageSize=50,
+        )
+        .execute()
+    )
+    files = response.get("files", [])
+
+    pbix_files = [f for f in files if f["name"].lower().endswith(".pbix")]
+    pdf_files = [f for f in files if f["name"].lower().endswith(".pdf")]
+
+    target_file = None
+    if pbix_files:
+        target_file = pbix_files[0]
+    elif pdf_files:
+        target_file = pdf_files[0]
+
+    if not target_file:
+        return None, None, None
+
+    file_id = target_file["id"]
+    file_name = target_file["name"]
+    drive_link = f"https://drive.google.com/file/d/{file_id}/view"
+    raw_bytes = _download_drive_file_bytes(service, file_id)
+
+    if file_name.lower().endswith(".pbix"):
+        parsed_text = parse_pbix_content(raw_bytes, file_name)
+    else:
+        parsed_text = parse_pdf_content(raw_bytes, file_name)
+
+    header = f"ÖĞRENCİ: {student_name}\nDOSYA: {file_name}\n\n"
+    return header + parsed_text, file_name, drive_link
