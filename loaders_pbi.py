@@ -27,7 +27,7 @@ def get_pbi_root_folder_id():
     return str(folder_id).strip()
 
 
-def get_pbi_student_folders():
+def list_pbi_student_folders():
     """Power BI ana klasörü altındaki tüm öğrenci klasörlerini döndürür."""
     service = get_oauth_drive_service()
     root_id = get_pbi_root_folder_id()
@@ -251,7 +251,7 @@ def parse_pdf_content(raw_bytes, file_name):
     return "\n".join(lines)[:45000]
 
 
-def get_student_pbi_content(folder_id, student_name):
+def get_pbi_file_from_student_folder(folder_id, student_name):
     """Öğrencinin klasöründeki .pbix veya .pdf dosyasını bulur ve özetini döndürür."""
     service = get_oauth_drive_service()
     query = f"'{folder_id}' in parents and trashed = false"
